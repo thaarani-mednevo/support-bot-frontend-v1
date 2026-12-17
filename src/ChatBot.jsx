@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-// import { getConfig, portalUid, post, postAudio, postSpeak } from "./api.js";
-import { dummyLogin, dummyLogout, getConfig, getMe, portalUid, post, postAudio, postSpeak } from "./api.js";
+import { dummyLogin, dummyLogout, getConfig, getMe, portalUid, post, postAudio, postChatStream } from "./api.js";
 import useVoice from "./useVoice.js";
 import TypeText from "./TypeText.jsx";
 import LinkText from "./LinkText.jsx";
@@ -49,40 +48,6 @@ function playAudio(audio, onEnd) {
   audio.onerror = () => onEnd?.();
   player.audio = audio;
   audio.play().catch(() => onEnd?.());
-}
-
-// The server returns the audio inside the chat response (base64 MP3).
-// Returns { play(onEnd), seconds } so the text and the voice start and finish together.
-async function prepareSpeech(text, audioBase64) {
-  const estimate = Math.max(1, text.length / CHARS_PER_SECOND);
-  // No browser fallback while testing: if the server audio is missing, stay silent
-  if (!audioBase64) {
-    return { play: (onEnd) => setTimeout(() => onEnd?.(), estimate * 1000), seconds: estimate };
-  }
-
-  // WAV (local Piper voice) starts with "RIFF" ("UklGR" in base64); pre-made FAQ audio is MP3.
-  const mime = audioBase64.startsWith("UklGR") ? "audio/wav" : "audio/mpeg";
-  const audio = new Audio(`data:${mime};base64,${audioBase64}`);
-  const seconds = await new Promise((resolve) => {
-    const done = () =>
-      resolve(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estimate);
-    audio.onloadedmetadata = done;
-    audio.onerror = () => resolve(estimate);
-    setTimeout(done, 1000); // some MP3s report no duration
-  });
-  return { play: (onEnd) => playAudio(audio, onEnd), seconds };
-}
-
-// Voice of the last reply, fetched after the text is already on screen.
-// stillWanted() is false when the voice was switched off or the call ended meanwhile.
-async function speakLast(stillWanted, onEnd) {
-  try {
-    const blob = await postSpeak();
-    if (!stillWanted()) return onEnd?.();
-    playAudio(new Audio(URL.createObjectURL(blob)), onEnd);
-  } catch {
-    onEnd?.();
-  }
 }
 
 // Animated orb for the voice call: state = idle | listening | thinking | speaking
@@ -456,20 +421,54 @@ export default function ChatBot() {
     add({ from: "user", text: question });
     setTyping(true);
     try {
-      const data = await post("chat", { message: question });
-      add({
-        from: "bot",
-        text: data.reply,
-        kind: data.kind,
-        offerHuman: data.offer_human,
-        suggestions: data.suggestions,
-        links: data.links,
-        animate: data.kind !== "emergency", // emergency message must show instantly
-      });
+      const show = (data) => {
+        add({
+          from: "bot",
+          text: data.reply,
+          kind: data.kind,
+          offerHuman: data.offer_human,
+          suggestions: data.suggestions,
+          links: data.links,
+          animate: data.kind !== "emergency", // emergency message must show instantly
+          duration: data.seconds ? data.seconds * 1000 : undefined, // text finishes when the voice finishes
+        });
+        setTyping(false);
+      };
       if (speakRef.current) {
-        // the text is already on screen; the voice follows as soon as the server has it
-        setSpeaking(true);
-        speakLast(() => speakRef.current, () => setSpeaking(false));
+        const queue = [];
+        let busy = false;
+        let finished = false;
+        const playNext = () => {
+          if (!speakRef.current) {
+            queue.length = 0;
+            busy = false;
+            setSpeaking(false);
+            return;
+          }
+          const b64 = queue.shift();
+          if (!b64) {
+            busy = false;
+            if (finished) setSpeaking(false);
+            return;
+          }
+          busy = true;
+          const mime = b64.startsWith("UklGR") ? "audio/wav" : "audio/mpeg";
+          playAudio(new Audio(`data:${mime};base64,${b64}`), playNext);
+        };
+        await postChatStream(question, (line) => {
+          if (line.reply !== undefined) show(line);
+          if (line.audio) {
+            queue.push(line.audio);
+            if (!busy) {
+              setSpeaking(true);
+              playNext();
+            }
+          }
+        });
+        finished = true;
+        if (!busy) setSpeaking(false);
+      } else {
+        show(await post("chat", { message: question }));
       }
     } catch (err) {
       add({ from: "bot", text: err.message });

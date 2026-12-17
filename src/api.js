@@ -70,18 +70,36 @@ export async function postAudio(blob) {
   return data;
 }
 
-// Text to speech: bot reply text -> MP3 blob.
-export async function postSpeak() {
-  // The server speaks its own last approved reply, so no text is sent.
-  const res = await fetch(`${BASE}/speak/`, {
+// Chat with voice: the server streams one JSON object per line.
+// First line = reply + first audio, next lines = more audio. onLine() gets each line.
+export async function postChatStream(message, onLine) {
+  const res = await fetch(`${BASE}/chat/`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
-    body: "{}",
+    body: JSON.stringify({ message, speak: true }),
   });
-  if (!res.ok) throw new Error(genericError);
-  return res.blob();
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || genericError);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (line) onLine(JSON.parse(line));
+    }
+  }
 }
+
+
 
 
 // Who is logged in? Real endpoint, it stays when the real login is connected.
